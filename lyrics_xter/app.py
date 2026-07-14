@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import textwrap
 import time
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Any, Iterable
 
 import requests
 from rich.align import Align
@@ -17,19 +19,20 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.text import Text
 
-try:
-    from pyfiglet import Figlet
-except ModuleNotFoundError:
-    Figlet = None
-
 PLAYER = os.environ.get("LYRICS_XTER_PLAYER", "spotify")
-PLAYERCTL = shutil.which("playerctl")
 LRCLIB_URL = "https://lrclib.net/api/get"
 REFRESH_SECONDS = 0.10
 RESYNC_SECONDS = 1.25
 LYRICS_RETRY_SECONDS = 5.0
 SYNC_OFFSET_SECONDS = float(os.environ.get("LYRICS_XTER_OFFSET", "0.0"))
-FIGLET = Figlet(font="small") if Figlet is not None else None
+WINDOWS_STATUS_NAMES = {
+    0: "Closed",
+    1: "Opened",
+    2: "Changing",
+    3: "Stopped",
+    4: "Playing",
+    5: "Paused",
+}
 
 
 @dataclass(frozen=True)
@@ -93,11 +96,187 @@ class PlaybackClock:
         self.playing = playing
 
 
+class PlayerctlBackend:
+    def __init__(self, player: str) -> None:
+        self.player = player
+        self.playerctl = shutil.which("playerctl")
+        self.label = player
+
+    def check(self) -> str | None:
+        if self.playerctl:
+            return None
+        return "playerctl no esta instalado. En Arch: sudo pacman -S playerctl"
+
+    def get_current_track(self) -> Track | None:
+        if not self.playerctl:
+            return None
+
+        metadata_command = [
+            self.playerctl,
+            "-p",
+            self.player,
+            "metadata",
+            "--format",
+            "{{artist}}\t{{title}}\t{{album}}\t{{mpris:length}}",
+        ]
+        metadata_completed = subprocess.run(metadata_command, capture_output=True, text=True, check=False)
+        if metadata_completed.returncode != 0:
+            return None
+
+        line = metadata_completed.stdout.strip()
+        if not line:
+            return None
+
+        parts = line.split("\t")
+        if len(parts) != 4:
+            return None
+
+        status = self.get_player_status()
+        artist, title, album, length = parts
+        if not title.strip():
+            return None
+
+        try:
+            length_us = int(length)
+        except ValueError:
+            length_us = 0
+
+        return Track(
+            status=status.strip() or "Unknown",
+            artist=artist.strip() or "Unknown Artist",
+            title=title.strip(),
+            album=album.strip(),
+            length_us=length_us,
+        )
+
+    def get_player_status(self) -> str:
+        if not self.playerctl:
+            return "Unknown"
+
+        command = [self.playerctl, "-p", self.player, "status"]
+        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        if completed.returncode != 0:
+            return "Unknown"
+        status = completed.stdout.strip()
+        return status or "Unknown"
+
+    def get_position_seconds(self) -> float:
+        if not self.playerctl:
+            return 0.0
+
+        command = [self.playerctl, "-p", self.player, "position"]
+        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        if completed.returncode != 0:
+            return 0.0
+        try:
+            return float(completed.stdout.strip())
+        except ValueError:
+            return 0.0
+
+
+class WindowsMediaBackend:
+    def __init__(self, player: str) -> None:
+        self.player = player.lower()
+        self.label = f"Windows Media ({player})"
+        self.import_error: Exception | None = None
+        self.session_manager: Any = None
+
+        try:
+            from winrt.windows.media.control import (  # type: ignore[import-not-found]
+                GlobalSystemMediaTransportControlsSessionManager,
+            )
+        except ModuleNotFoundError as exc:
+            self.import_error = exc
+            self.manager_class: Any = None
+        else:
+            self.manager_class = GlobalSystemMediaTransportControlsSessionManager
+
+    def check(self) -> str | None:
+        if self.import_error is None:
+            return None
+        return "Soporte de Windows no instalado. Ejecuta: python -m pip install -e ."
+
+    def get_current_track(self) -> Track | None:
+        if self.import_error is not None:
+            return None
+        return self._run(self._get_current_track(), None)
+
+    def get_position_seconds(self) -> float:
+        if self.import_error is not None:
+            return 0.0
+        return self._run(self._get_position_seconds(), 0.0)
+
+    def _run(self, awaitable: Any, fallback: Any) -> Any:
+        try:
+            return asyncio.run(awaitable)
+        except Exception:
+            return fallback
+
+    async def _get_current_track(self) -> Track | None:
+        session = await self._get_session()
+        if session is None:
+            return None
+
+        properties = await session.try_get_media_properties_async()
+        title = (getattr(properties, "title", "") or "").strip()
+        if not title:
+            return None
+
+        artist = (getattr(properties, "artist", "") or "").strip() or "Unknown Artist"
+        album = (getattr(properties, "album_title", "") or "").strip()
+        status = windows_status_name(session.get_playback_info().playback_status)
+        length_us = int(self._get_session_length_seconds(session) * 1_000_000)
+
+        return Track(
+            status=status,
+            artist=artist,
+            title=title,
+            album=album,
+            length_us=length_us,
+        )
+
+    async def _get_position_seconds(self) -> float:
+        session = await self._get_session()
+        if session is None:
+            return 0.0
+        timeline = session.get_timeline_properties()
+        return seconds_from_timespan(getattr(timeline, "position", 0.0))
+
+    async def _get_session(self) -> Any | None:
+        if self.manager_class is None:
+            return None
+
+        manager = await self.manager_class.request_async()
+        self.session_manager = manager
+        sessions = list(manager.get_sessions())
+        for session in sessions:
+            source = str(getattr(session, "source_app_user_model_id", "") or "").lower()
+            if self.player and self.player in source:
+                return session
+
+        return manager.get_current_session()
+
+    def _get_session_length_seconds(self, session: Any) -> float:
+        timeline = session.get_timeline_properties()
+        start = seconds_from_timespan(getattr(timeline, "start_time", 0.0))
+        end = seconds_from_timespan(getattr(timeline, "end_time", 0.0))
+        if end > start:
+            return end - start
+        return end
+
+
+def create_player_backend() -> PlayerctlBackend | WindowsMediaBackend:
+    if platform.system().lower() == "windows":
+        return WindowsMediaBackend(PLAYER)
+    return PlayerctlBackend(PLAYER)
+
+
 def main() -> None:
     console = Console()
-    if not PLAYERCTL:
-        console.print("[bold red]playerctl no esta instalado.[/bold red]")
-        console.print("Instalalo con: `sudo pacman -S playerctl`")
+    backend = create_player_backend()
+    backend_error = backend.check()
+    if backend_error is not None:
+        console.print(f"[bold red]{backend_error}[/bold red]")
         raise SystemExit(1)
 
     cache: dict[tuple[str, str], Lyrics] = {}
@@ -107,9 +286,9 @@ def main() -> None:
     last_resync_at = 0.0
     last_lyrics_fetch_at = 0.0
 
-    with Live(render_waiting(PLAYER), console=console, refresh_per_second=20, screen=True) as live:
+    with Live(render_waiting(backend.label), console=console, refresh_per_second=20, screen=True) as live:
         while True:
-            track = get_current_track()
+            track = backend.get_current_track()
             if track != current_track:
                 current_track = track
                 last_resync_at = 0.0
@@ -117,9 +296,9 @@ def main() -> None:
                 if track is None:
                     current_lyrics = None
                     clock.reset(0.0, False)
-                    live.update(render_waiting(PLAYER))
+                    live.update(render_waiting(backend.label))
                 else:
-                    initial_position = get_position_seconds()
+                    initial_position = backend.get_position_seconds()
                     clock.reset(initial_position, track.status.lower() == "playing")
                     current_lyrics = cache.get(track.cache_key)
                     if current_lyrics is None:
@@ -133,7 +312,7 @@ def main() -> None:
                 is_playing = current_track.status.lower() == "playing"
                 now = time.monotonic()
                 if (now - last_resync_at) >= RESYNC_SECONDS or not is_playing:
-                    observed_position = get_position_seconds()
+                    observed_position = backend.get_position_seconds()
                     clock.maybe_resync(observed_position, is_playing)
                     last_resync_at = now
 
@@ -156,64 +335,25 @@ def main() -> None:
             time.sleep(REFRESH_SECONDS)
 
 
-def get_current_track() -> Track | None:
-    metadata_command = [
-        PLAYERCTL,
-        "-p",
-        PLAYER,
-        "metadata",
-        "--format",
-        "{{artist}}\t{{title}}\t{{album}}\t{{mpris:length}}",
-    ]
-    metadata_completed = subprocess.run(metadata_command, capture_output=True, text=True, check=False)
-    if metadata_completed.returncode != 0:
-        return None
-
-    line = metadata_completed.stdout.strip()
-    if not line:
-        return None
-
-    parts = line.split("\t")
-    if len(parts) != 4:
-        return None
-
-    status = get_player_status()
-    artist, title, album, length = parts
-    if not title.strip():
-        return None
+def seconds_from_timespan(value: Any) -> float:
+    if hasattr(value, "total_seconds"):
+        return max(0.0, float(value.total_seconds()))
 
     try:
-        length_us = int(length)
-    except ValueError:
-        length_us = 0
-
-    return Track(
-        status=status.strip() or "Unknown",
-        artist=artist.strip() or "Unknown Artist",
-        title=title.strip(),
-        album=album.strip(),
-        length_us=length_us,
-    )
-
-
-def get_player_status() -> str:
-    command = [PLAYERCTL, "-p", PLAYER, "status"]
-    completed = subprocess.run(command, capture_output=True, text=True, check=False)
-    if completed.returncode != 0:
-        return "Unknown"
-    status = completed.stdout.strip()
-    return status or "Unknown"
-
-
-def get_position_seconds() -> float:
-    command = [PLAYERCTL, "-p", PLAYER, "position"]
-    completed = subprocess.run(command, capture_output=True, text=True, check=False)
-    if completed.returncode != 0:
+        numeric_value = float(value)
+    except (TypeError, ValueError):
         return 0.0
+
+    if abs(numeric_value) > 1_000_000:
+        return max(0.0, numeric_value / 10_000_000)
+    return max(0.0, numeric_value)
+
+
+def windows_status_name(status: Any) -> str:
     try:
-        return float(completed.stdout.strip())
-    except ValueError:
-        return 0.0
+        return WINDOWS_STATUS_NAMES.get(int(status), "Unknown")
+    except (TypeError, ValueError):
+        return str(status).split(".")[-1].title() or "Unknown"
 
 
 def fetch_lyrics(track: Track) -> Lyrics | None:
@@ -284,8 +424,7 @@ def render_track(
     elif lyrics.synced:
         body = Panel(
             render_synced_lyrics(lyrics.synced, position_seconds, terminal_width, terminal_height),
-            title="live scene",
-            border_style="bright_magenta",
+            border_style="bright_cyan",
         )
     else:
         body = Panel(render_plain_lyrics(lyrics.plain, terminal_width, terminal_height), title="lyrics", border_style="cyan")
@@ -325,9 +464,15 @@ def render_synced_lyrics(
     if not sequence:
         return Align.center(Text("No hay letra sincronizada.", style="yellow"), vertical="middle")
 
-    content_width = max(terminal_width - 10, 20)
+    content_width = scene_content_width(terminal_width)
     available_rows = max(terminal_height - 11, 8)
-    scene_lines = build_synced_scene(sequence, current_index, position_seconds, content_width, available_rows)
+    scene_lines = build_synced_scene(
+        sequence,
+        current_index,
+        position_seconds,
+        content_width,
+        available_rows,
+    )
 
     body = Text(justify="center")
     for line in scene_lines:
@@ -370,6 +515,7 @@ def build_active_line(
     current_index: int,
     position_seconds: float,
     content_width: int,
+    available_rows: int,
 ) -> list[Text]:
     if not sequence:
         return [Text("", justify="center")]
@@ -378,12 +524,8 @@ def build_active_line(
     next_time = sequence[current_index + 1].time_seconds if current_index + 1 < len(sequence) else line.time_seconds + 4
     span = max(next_time - line.time_seconds, 0.8)
     progress = min(max((position_seconds - line.time_seconds) / span, 0.0), 1.0)
-    wrapped = wrap_visual_line(line.text, content_width)
-
-    current: list[Text] = []
-    for chunk in wrapped:
-        current.append(build_progress_text(chunk, progress))
-    return current
+    wrapped = wrap_scene_line(line.text, content_width, available_rows)
+    return build_progress_lines(wrapped, progress)
 
 
 def build_synced_scene(
@@ -393,24 +535,28 @@ def build_synced_scene(
     content_width: int,
     available_rows: int,
 ) -> list[Text]:
-    current_lines = build_active_scene(sequence, current_index, position_seconds, content_width, available_rows)
-    remaining_rows = max(0, available_rows - len(current_lines))
-    context_top_rows = min(2, remaining_rows // 3)
-    context_bottom_rows = min(2, remaining_rows - context_top_rows)
+    current_lines = build_active_scene(
+        sequence,
+        current_index,
+        position_seconds,
+        content_width,
+        available_rows,
+    )
+    previous_rows = collect_context_rows(sequence, current_index - 1, -1, 1, content_width, past=True)
+    next_rows = collect_context_rows(sequence, current_index + 1, 1, 1, content_width, past=False)
 
-    previous_rows = collect_context_rows(sequence, current_index - 1, -1, context_top_rows, content_width, past=True)
-    next_rows = collect_context_rows(sequence, current_index + 1, 1, context_bottom_rows, content_width, past=False)
-
-    total_used = len(previous_rows) + len(current_lines) + len(next_rows)
-    top_padding = max(0, (available_rows - total_used) // 2)
-    bottom_padding = max(0, available_rows - total_used - top_padding)
-
-    lines: list[Text] = [Text(" ") for _ in range(top_padding)]
-    lines.extend(previous_rows)
+    lines: list[Text] = []
+    if previous_rows:
+        lines.extend(previous_rows)
+        lines.append(Text(" "))
+        lines.append(Text(" "))
     lines.extend(current_lines)
-    lines.extend(next_rows)
-    lines.extend(Text(" ") for _ in range(bottom_padding))
-    return lines[:available_rows]
+    if next_rows:
+        lines.append(Text(" "))
+        lines.append(Text(" "))
+        lines.extend(next_rows)
+
+    return center_scene_rows(lines, available_rows)
 
 
 def build_active_scene(
@@ -420,23 +566,18 @@ def build_active_scene(
     content_width: int,
     available_rows: int,
 ) -> list[Text]:
-    active_chunks = build_active_line(sequence, current_index, position_seconds, content_width)
-    raw_line = sequence[current_index].text.strip()
+    return build_active_line(sequence, current_index, position_seconds, content_width, available_rows)
 
-    figlet_rows = build_figlet_rows(raw_line, position_seconds, sequence, current_index, content_width, available_rows)
-    if figlet_rows is not None:
-        return figlet_rows
 
-    badge = Text(justify="center")
-    badge.append("NOW SINGING", style="bold bright_magenta")
+def center_scene_rows(rows: list[Text], available_rows: int) -> list[Text]:
+    if not rows:
+        return [Text(" ") for _ in range(available_rows)]
+    if len(rows) >= available_rows:
+        return rows[:available_rows]
 
-    glow = Text(justify="center")
-    glow.append("· " * max(6, content_width // 10), style="magenta")
-
-    scene: list[Text] = [badge, Text(" "), glow, Text(" ")]
-    scene.extend(active_chunks)
-    scene.extend([Text(" "), glow.copy()])
-    return scene[:available_rows]
+    top_padding = max(0, (available_rows - len(rows)) // 2)
+    bottom_padding = max(0, available_rows - len(rows) - top_padding)
+    return [Text(" ") for _ in range(top_padding)] + rows + [Text(" ") for _ in range(bottom_padding)]
 
 
 def collect_context_rows(
@@ -486,70 +627,82 @@ def wrap_visual_line(value: str, width: int) -> list[str]:
     return textwrap.wrap(value, width=width, break_long_words=False, break_on_hyphens=False) or [""]
 
 
-def build_progress_text(value: str, progress: float) -> Text:
-    reveal_count = max(1 if value.strip() else 0, min(len(value), int(len(value) * progress)))
+def scene_content_width(terminal_width: int) -> int:
+    return max(20, terminal_width - 2)
+
+
+def wrap_scene_line(value: str, max_width: int, available_rows: int) -> list[str]:
+    cleaned = re.sub(r"\s+", " ", value).strip()
+    if not cleaned:
+        return [""]
+
+    max_lines = 2
+    wrapped = wrap_visual_line(cleaned, max_width)
+    if len(wrapped) <= max_lines:
+        return wrapped
+    return compress_to_two_lines(cleaned, max_width)
+
+
+def compress_to_two_lines(value: str, max_width: int) -> list[str]:
+    words = value.split()
+    if len(words) <= 1:
+        return wrap_visual_line(value, max_width)[:2]
+
+    best_pair: tuple[str, str] | None = None
+    best_score: int | None = None
+    for index in range(1, len(words)):
+        first = " ".join(words[:index])
+        second = " ".join(words[index:])
+        if len(first) > max_width or len(second) > max_width:
+            continue
+        score = abs(len(first) - len(second))
+        if best_score is None or score < best_score:
+            best_score = score
+            best_pair = (first, second)
+
+    if best_pair is not None:
+        return [best_pair[0], best_pair[1]]
+
+    wrapped = wrap_visual_line(value, max_width)
+    if len(wrapped) <= 2:
+        return wrapped
+    return [wrapped[0], " ".join(wrapped[1:])[:max_width]]
+
+
+def build_progress_lines(lines: list[str], progress: float) -> list[Text]:
+    full_text = " ".join(line.strip() for line in lines).strip()
+    if not full_text:
+        return [Text("", justify="center")]
+
+    reveal_total = max(1, min(len(full_text), int(len(full_text) * progress)))
+    rendered: list[Text] = []
+    consumed = 0
+
+    for index, line in enumerate(lines):
+        separator = 1 if index > 0 else 0
+        line_length = len(line.strip())
+        visible_length = max(0, min(line_length, reveal_total - consumed - separator))
+        rendered.append(build_progress_text(line, visible_length))
+        consumed += separator + line_length
+
+    return rendered
+
+
+def build_progress_text(value: str, reveal_count: int) -> Text:
+    reveal_count = max(1 if value.strip() else 0, min(len(value), reveal_count))
     revealed = value[:reveal_count]
     pending = value[reveal_count:]
 
     text = Text(justify="center")
+    if value.strip():
+        text.append("  ", style="on grey19")
     if revealed:
-        text.append(revealed, style="bold white on bright_magenta")
+        text.append(revealed, style="bold black on bright_cyan")
     if pending:
-        text.append(pending, style="bold grey35")
+        text.append(pending, style="bold bright_white on grey19")
+    if value.strip():
+        text.append("  ", style="on grey19")
     return text
-
-
-def build_figlet_rows(
-    raw_line: str,
-    position_seconds: float,
-    sequence: list[LyricLine],
-    current_index: int,
-    content_width: int,
-    available_rows: int,
-) -> list[Text] | None:
-    if not raw_line:
-        return None
-    if FIGLET is None:
-        return None
-    if len(raw_line) > 18:
-        return None
-
-    ascii_art = FIGLET.renderText(raw_line.upper()).rstrip("\n")
-    rows = ascii_art.splitlines()
-    if not rows:
-        return None
-    if max(len(row) for row in rows) > content_width:
-        return None
-    if len(rows) + 4 > available_rows:
-        return None
-
-    line = sequence[current_index]
-    next_time = sequence[current_index + 1].time_seconds if current_index + 1 < len(sequence) else line.time_seconds + 4
-    span = max(next_time - line.time_seconds, 0.8)
-    progress = min(max((position_seconds - line.time_seconds) / span, 0.0), 1.0)
-    filled_columns = int(max(len(row) for row in rows) * progress)
-
-    badge = Text(justify="center")
-    badge.append("LIVE TAKE", style="bold bright_magenta")
-    frame_top = Text(justify="center")
-    frame_top.append("═" * min(content_width - 2, max(len(row) for row in rows) + 4), style="magenta")
-
-    scene: list[Text] = [badge, Text(" "), frame_top]
-    for row in rows:
-        art_row = Text(justify="center")
-        revealed_limit = min(len(row), filled_columns)
-        revealed = row[:revealed_limit]
-        pending = row[revealed_limit:]
-        if revealed:
-            art_row.append(revealed, style="bold white")
-        if pending:
-            art_row.append(pending, style="magenta")
-        scene.append(art_row)
-
-    frame_bottom = Text(justify="center")
-    frame_bottom.append("═" * min(content_width - 2, max(len(row) for row in rows) + 4), style="magenta")
-    scene.extend([frame_bottom])
-    return scene[:available_rows]
 
 
 def format_seconds(total_seconds: float) -> str:

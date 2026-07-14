@@ -21,6 +21,6 @@ if [ ! -d "$VENV_DIR" ]; then
 fi
 
 "$VENV_DIR/bin/python" -m pip install --quiet --upgrade pip >/dev/null
-"$VENV_DIR/bin/python" -m pip install --quiet -r "$ROOT_DIR/requirements.txt"
+"$VENV_DIR/bin/python" -m pip install --quiet -e "$ROOT_DIR"
 
 exec "$VENV_DIR/bin/python" -m lyrics_xter "$@"

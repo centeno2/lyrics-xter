@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lyrics-xter"
+version = "0.1.0"
+description = "Terminal live lyrics for Spotify"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.32.0",
+    "rich>=13.7.0",
+    "winrt-Windows.Media.Control>=3.2.1; platform_system == 'Windows'",
+]
+
+[project.scripts]
+lyrics-xter = "lyrics_xter.app:main"
+
+[tool.setuptools]
+packages = ["lyrics_xter"]
